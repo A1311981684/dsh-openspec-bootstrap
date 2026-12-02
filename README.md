@@ -19,6 +19,7 @@ DSH Web 插件：在 DSH 工作区一键初始化 OpenSpec 2.x，让规格驱动
 
 ![新建工作区后询问是否初始化](docs/market/01-new-workspace.png)
 ![会话工具行按钮与目标目录提示](docs/market/02-session-button.png)
+![初始化前的确认与沙箱模式](docs/market/05-confirm-init.png)
 ![撤销初始化确认](docs/market/03-undo-dialog.png)
 ![未安装 OpenSpec 时的安装指引](docs/market/04-not-installed.png)
 
@@ -57,15 +58,17 @@ npm install -g @fission-ai/openspec@latest
 
 ## 安全说明
 
-- 状态、初始化与撤销等本机接口均先调用 `ctx.connection.requestRejection` 做宿主认证；拿不到认证能力或认证抛错时直接拒绝，同源检查仅作为附加防线。
-- `openspec init` 只由用户点击按钮或确认弹窗触发，不接收自由路径；接口只接收 `workspaceId`，真实目录由宿主反查。
-- 撤销删除前对每个路径做 realpath 包含性校验，确保不会删除目标目录之外的文件。
+- **沙箱继承**：初始化和撤销都通过 `ctx.shell` 在沙箱执行器里运行，会话内触发时继承该会话当前的沙箱模式（只读 / 工作区内修改 / 完全访问）；目标目录不在会话可写根下时，执行期间临时授权、用完立即释放。新建工作区弹窗没有会话，使用部署默认模式，边界设为该工作区目录。
+- **审批策略分支**：DSH 的审批接口要求会话有 open turn，浏览器按钮触发时通常不满足，因此插件按会话审批策略执行——`ask` 时先弹插件内确认框，确认后才发起；`never` 时允许一键执行。接口层同样校验，`ask` 且未确认直接拒绝，不执行任何命令。
+- **宿主认证**：状态、初始化、撤销三条接口都先调用 `ctx.connection.requestRejection`，拿不到认证能力或抛错时直接拒绝。
+- **路径限制**：接口只接收 `workspaceId`，真实目录由宿主 `workspaceRegistry` 反查；撤销删除前对每个路径做 realpath 包含性校验，只删本插件写入的文件，目录里有用户内容时拒绝撤销。
+- **fail closed**：宿主没有沙箱策略或 shell 执行器时直接报错，不回退到不受约束的执行方式。
 
 ## 开发
 
 ```sh
 npm test
-# node --test test/*.test.js，共 21 个用例，不需要安装依赖
+# node --test test/*.test.js，共 24 个测试文件（30 个用例），不需要安装依赖
 ```
 
 代码结构：`index.js` 是 Host 路由与认证，`client.js` 是 Web UI，`lib/openspec.js` 负责 OpenSpec 检测、初始化与撤销。

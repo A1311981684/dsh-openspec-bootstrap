@@ -7,7 +7,7 @@
 1. 新建工作区后弹窗询问是否初始化。选项为“初始化”“暂不”“初始化并以后都自动”。
 2. 已有工作区的会话输入框工具行右侧显示按钮。未初始化且检测不到可用 OpenSpec 2.x 时显示灰态“未安装 OpenSpec”，可查看安装方式和查找位置；未初始化且 OpenSpec 可用时显示“初始化 OpenSpec”；已初始化且可安全撤销时显示“撤销初始化”；已初始化但不提供撤销时显示灰态“OpenSpec 已初始化”，按钮可点击查看目标目录、技能状态和不能撤销的原因，并可在缺少项目内技能时补齐。
 
-按钮和弹窗都通过 Host 路由工作，前端只发送 `workspaceId`，真实目录由 Host 的 `workspaceRegistry` 反查，再按“从工作区目录向上找最近 `.git`（目录或文件）”的规则解析目标目录。
+按钮和弹窗都通过 Host 路由工作，前端发送 `workspaceId`（会话内额外带 `sessionId`，用于继承该会话的沙箱与审批策略），真实目录由 Host 的 `workspaceRegistry` 反查，再按“从工作区目录向上找最近 `.git`（目录或文件）”的规则解析目标目录。
 
 按钮悬浮会显示将执行的 `openspec init --tools dsh` 和解析后的目标目录；自动模式静默初始化后会显示 6 秒、可点击关闭的非模态提示，失败时同时弹窗。
 
@@ -76,7 +76,14 @@ dsh-openspec-bootstrap:auto-init = 1
 
 ## 限制与注意
 
-- Host 侧在 DSH 宿主 Node 进程中执行 `openspec`，不受 DSH 文件沙箱约束。这是必要的，因为目标目录常在沙箱根之外；插件通过只接受 `workspaceId`、宿主认证和同源校验来限制访问面。
+## 沙箱与审批
+
+- 初始化命令和撤销删除都通过 `ctx.shell` 在沙箱执行器里运行，不再直接调用 `child_process` 或 `node:fs`。
+- 会话内触发时：用 `ctx.sandboxPolicy.resolve({ session })` 继承该会话当前的沙箱模式（只读 / 工作区内修改 / 完全访问）；目标目录不在会话可写根下时，执行期间用 `registerWritableRoot` 临时授权，执行完立刻释放。
+- 新建工作区弹窗 / 自动模式触发时还没有会话：使用部署默认沙箱模式，边界设成正要初始化的工作区目录。
+- 审批：`ctx.approval.request` 要求会话有 open turn，浏览器点击场景通常不满足，因此插件按会话的审批策略分支——策略为 `ask` 时先弹插件内的确认框，确认后才带 `confirmed: true` 发起请求；策略为 `never` 时允许一键执行。接口层也会校验：`ask` 且未确认直接返回 412 `confirmation_required`，不执行任何命令。
+- 宿主没有提供沙箱策略或 shell 执行器时直接拒绝（fail closed），不会回退到不受约束的执行方式。
+- 同一目标目录的并发初始化会合并成一次执行。
 - 本机接口在处理业务前统一调用 `ctx.connection.requestRejection`；拿不到 `connection` 或认证抛错时直接拒绝（fail closed）。`Origin` 与请求 `Host` 的同源检查保留为附加防线，不同源返回 403。
 - 同一目标目录的并发初始化会合并成一次执行。
 - 只使用 Node 内置模块；浏览器侧只 require 平台提供的 `react` / `react-dom`。

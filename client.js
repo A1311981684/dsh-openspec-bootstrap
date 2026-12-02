@@ -182,6 +182,7 @@ window.__ModuleLoader__.load({
       const rect = props.rect
       const mode = props.mode ?? 'init'
       const targetPath = props.targetPath
+      const sandboxMode = props.sandboxMode
       const undo = props.undo
       const reason = props.reason
       const skills = props.skills !== null && typeof props.skills === 'object' ? props.skills : {}
@@ -200,7 +201,7 @@ window.__ModuleLoader__.load({
           top: above ? rect.top - 8 : rect.bottom + 8,
           transform: above ? 'translate(-50%, -100%)' : 'translate(-50%, 0)',
         })
-      }, [rect, mode, targetPath, undo, reason, projectSkills, globalSkills])
+      }, [rect, mode, targetPath, sandboxMode, undo, reason, projectSkills, globalSkills])
 
       const placement = position === null
         ? { left: rect.left + rect.width / 2, top: rect.top - 8, transform: 'translate(-50%, -100%)', visibility: 'hidden' }
@@ -222,10 +223,16 @@ window.__ModuleLoader__.load({
         lines.push(`项目内技能：${projectSkills ? '有' : '无'}`)
         lines.push(`全局技能：${globalSkills ? '有' : '无'}`)
         if (reason === 'user_content') lines.push(undoReasonText(reason))
+      } else if (mode === 'read-only') {
+        lines.push('当前会话为只读模式，无法初始化 OpenSpec')
+        lines.push(`目录：${targetPath}`)
       } else {
         lines.push('openspec init --tools dsh')
         lines.push(`目录：${targetPath}`)
         if (projectSkills) lines.push('会刷新项目内技能')
+      }
+      if (sandboxMode !== undefined && sandboxMode !== null) {
+        lines.push(`沙箱：${sandboxModeText(sandboxMode)}`)
       }
       return createPortal(h('div', {
         ref: tooltipRef,
@@ -338,7 +345,7 @@ window.__ModuleLoader__.load({
         let alive = true
         const controller = new AbortController()
         setPhase('loading')
-        fetchStatus(workspaceId, controller.signal).then(value => {
+        fetchStatus(workspaceId, sessionId, controller.signal).then(value => {
           if (!alive) return
           setStatus(value)
           setPhase('idle')
@@ -352,7 +359,7 @@ window.__ModuleLoader__.load({
           alive = false
           controller.abort()
         }
-      }, [workspaceId, refresh])
+      }, [workspaceId, sessionId, refresh])
 
       const startInit = useCallback(async () => {
         if (workspaceId === undefined || workspaceId === null) return
@@ -361,11 +368,16 @@ window.__ModuleLoader__.load({
         setErrorKind('init')
         setPhase('running')
         try {
-          const result = await postInit(target)
+          const result = await postInit(target, sessionId)
           if (workspaceIdRef.current !== target) return
           if (result !== null && result.initialized === true) {
-            setStatus(result)
             setPhase('idle')
+            try {
+              const fresh = await fetchStatus(target, sessionId)
+              if (workspaceIdRef.current === target) setStatus(fresh)
+            } catch {
+              if (workspaceIdRef.current === target) setStatus(result)
+            }
             return
           }
           if (result !== null && typeof result === 'object') setStatus(result)
@@ -374,11 +386,16 @@ window.__ModuleLoader__.load({
           setPhase('error')
         } catch (cause) {
           if (cause?.name === 'AbortError' || workspaceIdRef.current !== target) return
+          if (cause?.code === 'confirmation_required') {
+            setPhase('idle')
+            store.openConfirmInit(target, status, sessionId)
+            return
+          }
           setError(cause)
           setErrorKind('init')
           setPhase('error')
         }
-      }, [workspaceId])
+      }, [workspaceId, sessionId, status, store])
 
       const startUndo = useCallback(async () => {
         if (workspaceId === undefined || workspaceId === null) return
@@ -389,14 +406,14 @@ window.__ModuleLoader__.load({
         undoCheckingRef.current = true
         setUndoChecking(true)
         try {
-          await store.requestUndo(target)
+          await store.requestUndo(target, sessionId)
         } finally {
           if (undoRequestRef.current === requestId) {
             undoCheckingRef.current = false
             setUndoChecking(false)
           }
         }
-      }, [store, workspaceId])
+      }, [store, workspaceId, sessionId])
 
       if (workspaceId === undefined || workspaceId === null) return null
       if (phase === 'loading') return null
@@ -408,6 +425,7 @@ window.__ModuleLoader__.load({
             style: styles.button,
             onClick: () => {
               if (errorKind === 'status') setRefresh(value => value + 1)
+              else if (status !== null && approvalPolicyOf(status) === 'ask') store.openConfirmInit(workspaceId, status, sessionId)
               else void startInit()
             },
           }, '重试'),
@@ -418,21 +436,27 @@ window.__ModuleLoader__.load({
       const running = phase === 'running'
       const undo = status.undo !== null && typeof status.undo === 'object' ? status.undo : null
       const skills = status.skills !== null && typeof status.skills === 'object' ? status.skills : {}
-      const mode = binaryUnavailable(status) && status.initialized !== true
-        ? 'not-installed'
-        : status.initialized !== true ? 'init' : undo?.allowed === true ? 'undo' : 'info'
+      const sandboxMode = status.sandbox !== null && typeof status.sandbox === 'object' ? status.sandbox.mode : undefined
+      const mode = status.initialized !== true
+        ? sandboxMode === 'read-only' ? 'read-only' : binaryUnavailable(status) ? 'not-installed' : 'init'
+        : undo?.allowed === true ? 'undo' : 'info'
       const label = mode === 'undo'
         ? undoChecking ? '检查中…' : '撤销初始化'
         : mode === 'info' ? 'OpenSpec 已初始化'
-          : mode === 'not-installed' ? '未安装 OpenSpec' : running ? '初始化中…' : '初始化 OpenSpec'
+          : mode === 'not-installed' ? '未安装 OpenSpec'
+            : mode === 'read-only' ? '只读（无法初始化）'
+              : running ? '初始化中…' : '初始化 OpenSpec'
       const targetPath = typeof status.targetPath === 'string' ? status.targetPath : ''
-      const disabled = mode === 'info' || mode === 'not-installed' ? false : running || undoChecking
+      const disabled = mode === 'info' || mode === 'not-installed'
+        ? false
+        : mode === 'read-only' ? true : running || undoChecking
       const button = h('button', {
         type: 'button',
         disabled,
+        title: mode === 'read-only' ? '当前会话为只读模式，无法初始化 OpenSpec。' : undefined,
         style: merge(
           styles.toolbar,
-          mode === 'info' || mode === 'not-installed' ? styles.toolbarMuted : null,
+          mode === 'info' || mode === 'not-installed' || mode === 'read-only' ? styles.toolbarMuted : null,
           anchorRect !== null && !disabled ? styles.toolbarHover : null,
           disabled ? styles.disabled : null,
         ),
@@ -442,10 +466,13 @@ window.__ModuleLoader__.load({
         onMouseLeave: () => setAnchorRect(null),
         onClick: () => {
           setAnchorRect(null)
-          if (mode === 'init') void startInit()
+          if (mode === 'init') {
+            if (approvalPolicyOf(status) === 'ask') store.openConfirmInit(workspaceId, status, sessionId)
+            else void startInit()
+          }
           else if (mode === 'undo' && !running) void startUndo()
-          else if (mode === 'info') store.openInfo(workspaceId, status)
-          else if (mode === 'not-installed') store.openNotInstalled(workspaceId, status)
+          else if (mode === 'info') store.openInfo(workspaceId, status, sessionId)
+          else if (mode === 'not-installed') store.openNotInstalled(workspaceId, status, sessionId)
         },
       }, label)
 
@@ -456,6 +483,7 @@ window.__ModuleLoader__.load({
             rect: anchorRect,
             mode,
             targetPath,
+            sandboxMode,
             undo,
             reason: undo?.reason,
             skills,
@@ -556,8 +584,12 @@ window.__ModuleLoader__.load({
           if (current.errorKind === 'init') void fillSkills()
           return
         }
+        if (current.mode === 'confirm-init') {
+          if (current.errorKind === 'init') void runInit(false)
+          return
+        }
         if (current.mode === 'undo') {
-          if (current.errorKind === 'status') void requestUndo(current.workspaceId)
+          if (current.errorKind === 'status') void requestUndo(current.workspaceId, current.sessionId)
           else void runUndo()
           return
         }
@@ -565,11 +597,11 @@ window.__ModuleLoader__.load({
         finishDialog()
       }
 
-      async function requestUndo(workspaceId) {
+      async function requestUndo(workspaceId, sessionId) {
         if (disposed || undoRequest !== null) return
         undoRequest = workspaceId
         try {
-          const status = await fetchStatus(workspaceId)
+          const status = await fetchStatus(workspaceId, sessionId)
           if (disposed || undoRequest !== workspaceId) return
           if (status === null || typeof status !== 'object') {
             throw new BootstrapError('bad_response', '服务器返回了空响应。')
@@ -583,9 +615,12 @@ window.__ModuleLoader__.load({
               active: {
                 mode: 'undo',
                 workspaceId,
+                sessionId,
                 workspacePath: typeof status.workspacePath === 'string' ? status.workspacePath : workspace?.path ?? '',
                 targetPath: typeof status.targetPath === 'string' ? status.targetPath : workspace?.path ?? '',
                 undo: null,
+                sandbox: statusSandbox(status),
+                approval: statusApproval(status),
                 phase: 'error',
                 error,
                 errorKind: 'status',
@@ -597,9 +632,12 @@ window.__ModuleLoader__.load({
           setActive({
             mode: 'undo',
             workspaceId,
+            sessionId,
             workspacePath: typeof status.workspacePath === 'string' ? status.workspacePath : '',
             targetPath: typeof status.targetPath === 'string' ? status.targetPath : '',
             undo,
+            sandbox: statusSandbox(status),
+            approval: statusApproval(status),
             phase: 'confirm',
             error: null,
             errorKind: null,
@@ -610,6 +648,7 @@ window.__ModuleLoader__.load({
           setActive({
             mode: 'undo',
             workspaceId,
+            sessionId,
             workspacePath: workspace?.path ?? '',
             targetPath: workspace?.path ?? '',
             undo: null,
@@ -644,7 +683,7 @@ window.__ModuleLoader__.load({
         if (current === null || current.mode !== 'undo' || current.phase === 'running') return
         setActive({ ...current, phase: 'running', error: null, errorKind: null })
         try {
-          await postUndo(current.workspaceId)
+          await postUndo(current.workspaceId, current.sessionId)
           if (disposed) return
           const latest = state.active
           if (latest === null || latest.mode !== 'undo' || latest.workspaceId !== current.workspaceId) return
@@ -653,20 +692,27 @@ window.__ModuleLoader__.load({
           if (cause?.name === 'AbortError' || disposed) return
           const latest = state.active
           if (latest === null || latest.mode !== 'undo' || latest.workspaceId !== current.workspaceId) return
+          if (cause?.code === 'confirmation_required') {
+            setActive({ ...latest, phase: 'confirm', error: null, errorKind: null })
+            return
+          }
           setActive({ ...latest, phase: 'error', error: cause, errorKind: 'undo' })
         }
       }
 
-      function openInfo(workspaceId, status) {
+      function openInfo(workspaceId, status, sessionId) {
         if (disposed || status === null || typeof status !== 'object' || status.initialized !== true) return
         const skills = status.skills !== null && typeof status.skills === 'object' ? status.skills : {}
         setActive({
           mode: 'info',
           workspaceId,
+          sessionId,
           workspacePath: typeof status.workspacePath === 'string' ? status.workspacePath : '',
           targetPath: typeof status.targetPath === 'string' ? status.targetPath : '',
           skills,
           undo: status.undo !== null && typeof status.undo === 'object' ? status.undo : null,
+          sandbox: statusSandbox(status),
+          approval: statusApproval(status),
           status,
           phase: 'idle',
           error: null,
@@ -674,13 +720,16 @@ window.__ModuleLoader__.load({
         })
       }
 
-      function openNotInstalled(workspaceId, status) {
+      function openNotInstalled(workspaceId, status, sessionId) {
         if (disposed || status === null || typeof status !== 'object' || status.initialized === true) return
         setActive({
           mode: 'not-installed',
           workspaceId,
+          sessionId,
           workspacePath: typeof status.workspacePath === 'string' ? status.workspacePath : '',
           targetPath: typeof status.targetPath === 'string' ? status.targetPath : '',
+          sandbox: statusSandbox(status),
+          approval: statusApproval(status),
           status,
           phase: 'idle',
           error: null,
@@ -690,13 +739,31 @@ window.__ModuleLoader__.load({
         })
       }
 
+      function openConfirmInit(workspaceId, status, sessionId) {
+        if (disposed) return
+        const value = status !== null && typeof status === 'object' ? status : {}
+        setActive({
+          mode: 'confirm-init',
+          workspaceId,
+          sessionId,
+          workspacePath: typeof value.workspacePath === 'string' ? value.workspacePath : '',
+          targetPath: typeof value.targetPath === 'string' ? value.targetPath : '',
+          sandbox: statusSandbox(value),
+          approval: statusApproval(value),
+          status: value,
+          phase: 'idle',
+          error: null,
+          errorKind: null,
+        })
+      }
+
       async function recheckNotInstalled() {
         if (disposed) return
         const current = state.active
         if (current === null || current.mode !== 'not-installed' || current.rechecking === true) return
         setActive({ ...current, rechecking: true, recheckMessage: null })
         try {
-          const status = await fetchStatus(current.workspaceId)
+          const status = await fetchStatus(current.workspaceId, current.sessionId)
           if (disposed) return
           const latest = state.active
           if (latest === null || latest.mode !== 'not-installed' || latest.workspaceId !== current.workspaceId) return
@@ -714,6 +781,8 @@ window.__ModuleLoader__.load({
             ...latest,
             workspacePath: typeof status.workspacePath === 'string' ? status.workspacePath : latest.workspacePath,
             targetPath: typeof status.targetPath === 'string' ? status.targetPath : latest.targetPath,
+            sandbox: statusSandbox(status),
+            approval: statusApproval(status),
             status,
             rechecking: false,
             recheckMessage: '仍未检测到',
@@ -732,7 +801,7 @@ window.__ModuleLoader__.load({
         if (current === null || current.mode !== 'info' || current.phase === 'running') return
         setActive({ ...current, phase: 'running', error: null, errorKind: null })
         try {
-          const result = await postInit(current.workspaceId)
+          const result = await postInit(current.workspaceId, current.sessionId)
           if (disposed) return
           const latest = state.active
           if (latest === null || latest.mode !== 'info' || latest.workspaceId !== current.workspaceId) return
@@ -753,6 +822,10 @@ window.__ModuleLoader__.load({
           if (cause?.name === 'AbortError' || disposed) return
           const latest = state.active
           if (latest === null || latest.mode !== 'info' || latest.workspaceId !== current.workspaceId) return
+          if (cause?.code === 'confirmation_required') {
+            setActive({ ...latest, mode: 'confirm-init', phase: 'idle', error: null, errorKind: null })
+            return
+          }
           setActive({ ...latest, phase: 'error', error: cause, errorKind: 'init' })
         }
       }
@@ -774,7 +847,7 @@ window.__ModuleLoader__.load({
 
         let status
         try {
-          status = await fetchStatus(workspaceId)
+          status = await fetchStatus(workspaceId, undefined)
         } catch (cause) {
           if (cause?.name === 'AbortError' || disposed) return
           setActive({
@@ -788,8 +861,11 @@ window.__ModuleLoader__.load({
 
         const base = {
           workspaceId,
+          sessionId: undefined,
           workspacePath: status.workspacePath || workspace.path,
           targetPath: status.targetPath || workspace.path,
+          sandbox: statusSandbox(status),
+          approval: statusApproval(status),
           status,
         }
 
@@ -808,8 +884,13 @@ window.__ModuleLoader__.load({
         }
 
         if (readAutoMode()) {
+          if (base.sandbox !== null && typeof base.sandbox === 'object' && base.sandbox.mode === 'read-only') {
+            const error = new BootstrapError('sandbox_read_only', '当前部署为只读模式，无法初始化 OpenSpec。')
+            showToast(`自动初始化 OpenSpec 失败：${errorSummary(error)}`, 'error')
+            return
+          }
           try {
-            const result = await postInit(workspaceId)
+            const result = await postInit(workspaceId, undefined)
             if (disposed) return
             if (result !== null && result.initialized === true) {
               showToast(`已自动初始化 OpenSpec：${base.targetPath}`, 'ok', 'reset-auto')
@@ -874,15 +955,31 @@ window.__ModuleLoader__.load({
         if (disposed) return
         const current = state.active
         if (current === null || current.phase === 'running') return
+        const sandboxMode = current.sandbox !== null && typeof current.sandbox === 'object'
+          ? current.sandbox.mode
+          : current.status !== null && typeof current.status === 'object'
+            && current.status.sandbox !== null && typeof current.status.sandbox === 'object'
+            ? current.status.sandbox.mode
+            : undefined
+        if (sandboxMode === 'read-only') {
+          setActive({
+            ...current,
+            phase: 'error',
+            errorKind: 'init',
+            error: new BootstrapError('sandbox_read_only', '当前沙箱为只读模式，无法初始化 OpenSpec。'),
+          })
+          return
+        }
         if (enableAuto) writeAutoMode()
         setActive({ ...current, phase: 'running', error: null, errorKind: null })
         try {
-          const result = await postInit(current.workspaceId)
+          const result = await postInit(current.workspaceId, current.sessionId)
           if (disposed) return
           const latest = state.active
           if (latest === null || latest.workspaceId !== current.workspaceId) return
           if (result !== null && result.initialized === true) {
             finishDialog()
+            if (!disposed) commit({ ...state, revision: state.revision + 1 })
             return
           }
           setActive({ ...latest, phase: 'error', errorKind: 'init', error: new BootstrapError('incomplete', '初始化命令执行完成，但目标目录仍缺少 OpenSpec 配置。') })
@@ -890,6 +987,10 @@ window.__ModuleLoader__.load({
           if (cause?.name === 'AbortError' || disposed) return
           const latest = state.active
           if (latest === null || latest.workspaceId !== current.workspaceId) return
+          if (cause?.code === 'confirmation_required') {
+            setActive({ ...latest, mode: 'confirm-init', phase: 'idle', error: null, errorKind: null })
+            return
+          }
           setActive({ ...latest, phase: 'error', error: cause, errorKind: 'init' })
         }
       }
@@ -934,6 +1035,7 @@ window.__ModuleLoader__.load({
         requestUndo,
         openInfo,
         openNotInstalled,
+        openConfirmInit,
         recheckNotInstalled,
         fillSkills,
         undo() {
@@ -994,6 +1096,14 @@ window.__ModuleLoader__.load({
       const isUndo = active.mode === 'undo'
       const isInfo = active.mode === 'info'
       const isNotInstalled = active.mode === 'not-installed'
+      const isConfirmInit = active.mode === 'confirm-init'
+      const sandboxMode = active.sandbox !== null && typeof active.sandbox === 'object'
+        ? active.sandbox.mode
+        : active.status !== null && typeof active.status === 'object'
+          && active.status.sandbox !== null && typeof active.status.sandbox === 'object'
+          ? active.status.sandbox.mode
+          : undefined
+      const readOnly = sandboxMode === 'read-only'
       const infoSkills = active.skills !== null && typeof active.skills === 'object' ? active.skills : {}
       const projectSkills = infoSkills.project === true
       const globalSkills = infoSkills.global === true
@@ -1015,9 +1125,11 @@ window.__ModuleLoader__.load({
           ? isError ? '撤销 OpenSpec 初始化失败' : '撤销 OpenSpec 初始化？'
           : isInfo
             ? 'OpenSpec 已初始化'
-            : isError
-              ? active.errorKind === 'status' ? '无法检查 OpenSpec 状态' : 'OpenSpec 初始化失败'
-              : '给这个工作区初始化 OpenSpec？'
+            : isConfirmInit
+              ? isError ? 'OpenSpec 初始化失败' : '初始化 OpenSpec？'
+              : isError
+                ? active.errorKind === 'status' ? '无法检查 OpenSpec 状态' : 'OpenSpec 初始化失败'
+                : '给这个工作区初始化 OpenSpec？'
 
       let content
       if (isUndo) {
@@ -1034,7 +1146,12 @@ window.__ModuleLoader__.load({
               h('span', { style: styles.label }, '将删除'),
               h('code', { style: styles.code }, `共 ${Number.isFinite(active.undo?.fileCount) ? active.undo.fileCount : 0} 项`),
               h('span', { style: styles.label }, '记录'),
-              h('code', { style: styles.code }, active.undo?.recorded === true ? '已记录（本插件创建）' : '无回执（按内容判断为空骨架）')))
+              h('code', { style: styles.code }, active.undo?.recorded === true ? '已记录（本插件创建）' : '无回执（按内容判断为空骨架）'),
+              sandboxMode !== undefined
+                ? h(React.Fragment, null,
+                  h('span', { style: styles.label }, '沙箱模式'),
+                  h('span', null, sandboxModeText(sandboxMode)))
+                : null))
       } else if (isInfo) {
         content = h(React.Fragment, null,
           isError
@@ -1047,12 +1164,20 @@ window.__ModuleLoader__.load({
             h('span', null, projectSkills ? '有' : '无'),
             h('span', { style: styles.label }, '全局技能'),
             h('span', null, globalSkills ? '有' : '无'),
+            sandboxMode !== undefined
+              ? h(React.Fragment, null,
+                h('span', { style: styles.label }, '沙箱模式'),
+                h('span', null, sandboxModeText(sandboxMode)))
+              : null,
             h('span', { style: styles.label }, '不能撤销'),
             h('span', null, undoReasonText(active.undo?.reason))),
           !isError && !projectSkills && infoBinaryMissing
             ? h('p', { style: styles.bodyText }, '未检测到 OpenSpec，安装后才能补齐项目内技能。')
             : null,
-          !isError && !projectSkills && !infoBinaryMissing
+          !isError && !projectSkills && !infoBinaryMissing && readOnly
+            ? h('p', { style: styles.bodyText }, '当前会话为只读模式，无法补齐项目内 DSH 技能。')
+            : null,
+          !isError && !projectSkills && !infoBinaryMissing && !readOnly
             ? h('p', { style: styles.bodyText }, '补齐只会新增项目内的 DSH 技能，不会删除现有规格、变更或其他文件。')
             : null)
       } else if (isNotInstalled) {
@@ -1068,6 +1193,19 @@ window.__ModuleLoader__.load({
           active.recheckMessage !== null && active.recheckMessage !== undefined
             ? h('div', { style: styles.warning }, active.recheckMessage)
             : null)
+      } else if (isConfirmInit) {
+        content = isError
+          ? h('div', { style: styles.errorBox },
+            h('div', { style: styles.errorText }, errorSummary(active.error)),
+            h('div', { style: { marginTop: '6px', color: 'var(--dsw-alias-label-secondary, #6b7280)', fontSize: '11px' } },
+              active.targetPath || active.workspacePath))
+          : h(React.Fragment, null,
+            h('p', { style: styles.bodyText }, '将在目标目录执行 openspec init --tools dsh，生成 OpenSpec 配置与 DSH Agent Skills。'),
+            h('div', { style: styles.pathBlock },
+              h('span', { style: styles.label }, '目标目录'),
+              h('code', { style: styles.code }, active.targetPath),
+              h('span', { style: styles.label }, '沙箱模式'),
+              h('span', null, sandboxModeText(sandboxMode))))
       } else {
         content = isError
           ? h('div', { style: styles.errorBox },
@@ -1083,11 +1221,19 @@ window.__ModuleLoader__.load({
                 ? h(React.Fragment, null,
                   h('span', { style: styles.label }, '目标仓库根'),
                   h('code', { style: styles.code }, active.targetPath))
+                : null,
+              sandboxMode !== undefined
+                ? h(React.Fragment, null,
+                  h('span', { style: styles.label }, '沙箱模式'),
+                  h('span', null, sandboxModeText(sandboxMode)))
                 : null),
             active.status !== undefined && active.status !== null && active.status.binary !== undefined
               && active.status.binary !== null && active.status.binary.ok === false
               ? h('div', { style: styles.warning },
                 '未找到可用的 OpenSpec 2.x。请检查插件配置 openspecPath、PATH 或 ~/.local/bin/openspec；点击初始化会显示具体错误。')
+              : null,
+            readOnly
+              ? h('div', { style: styles.warning }, '当前沙箱为只读模式，无法初始化 OpenSpec。')
               : null)
       }
 
@@ -1106,13 +1252,14 @@ window.__ModuleLoader__.load({
           : [
             !projectSkills && !infoBinaryMissing
               ? h('button', {
-                key: 'fill', ref: primaryRef, type: 'button', disabled: running,
-                style: merge(styles.actionButton, styles.actionPrimary, running ? styles.disabled : null),
+                key: 'fill', ref: readOnly ? null : primaryRef, type: 'button', disabled: running || readOnly,
+                title: readOnly ? '当前会话为只读模式，无法初始化 OpenSpec。' : undefined,
+                style: merge(styles.actionButton, styles.actionPrimary, running || readOnly ? styles.disabled : null),
                 onClick: () => { void store.fillSkills() },
-              }, running ? '补齐中…' : '在项目内补齐 DSH 技能')
+              }, readOnly ? '只读（无法初始化）' : running ? '补齐中…' : '在项目内补齐 DSH 技能')
               : null,
             h('button', {
-              key: 'close', ref: projectSkills || infoBinaryMissing ? primaryRef : null, type: 'button', disabled: running,
+              key: 'close', ref: projectSkills || infoBinaryMissing || readOnly ? primaryRef : null, type: 'button', disabled: running,
               style: merge(styles.actionButton, running ? styles.disabled : null),
               onClick: store.dismiss,
             }, '关闭'),
@@ -1150,19 +1297,36 @@ window.__ModuleLoader__.load({
             onClick: store.dismiss,
           }, '取消'),
         ]
+      } else if (isConfirmInit) {
+        actions = [
+          h('button', {
+            key: 'init', ref: primaryRef, type: 'button', disabled: running || readOnly,
+            title: readOnly ? '当前会话为只读模式，无法初始化 OpenSpec。' : undefined,
+            style: merge(styles.actionButton, styles.actionPrimary, running || readOnly ? styles.disabled : null),
+            onClick: () => { void store.initialize() },
+          }, readOnly ? '只读（无法初始化）' : running ? '初始化中…' : '初始化'),
+          h('button', {
+            key: 'cancel', type: 'button', disabled: running,
+            style: merge(styles.actionButton, running ? styles.disabled : null),
+            onClick: store.dismiss,
+          }, '取消'),
+        ]
       } else {
         actions = [
           h('button', {
-            key: 'init', ref: primaryRef, type: 'button', disabled: running,
-            style: merge(styles.actionButton, styles.actionPrimary, running ? styles.disabled : null),
+            key: 'init', ref: primaryRef, type: 'button', disabled: running || readOnly,
+            title: readOnly ? '当前会话为只读模式，无法初始化 OpenSpec。' : undefined,
+            style: merge(styles.actionButton, styles.actionPrimary, running || readOnly ? styles.disabled : null),
             onClick: () => { void store.initialize() },
-          }, running ? '初始化中…' : '初始化'),
+          }, readOnly ? '只读（无法初始化）' : running ? '初始化中…' : '初始化'),
           h('button', {
             key: 'later', type: 'button', disabled: running, style: merge(styles.actionButton, running ? styles.disabled : null),
             onClick: store.dismiss,
           }, '暂不'),
           h('button', {
-            key: 'auto', type: 'button', disabled: running, style: merge(styles.actionButton, running ? styles.disabled : null),
+            key: 'auto', type: 'button', disabled: running || readOnly,
+            title: readOnly ? '当前沙箱为只读模式，无法初始化 OpenSpec。' : undefined,
+            style: merge(styles.actionButton, running || readOnly ? styles.disabled : null),
             onClick: () => { void store.initializeAuto() },
           }, '初始化并以后都自动'),
         ]
@@ -1224,25 +1388,31 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function fetchStatus(workspaceId, signal) {
-      return requestJson(`${STATUS_PATH}?workspaceId=${encodeURIComponent(workspaceId)}`, signal === undefined ? {} : { signal })
+    function fetchStatus(workspaceId, sessionId, signal) {
+      const query = new URLSearchParams({ workspaceId })
+      if (typeof sessionId === 'string' && sessionId.length > 0) query.set('sessionId', sessionId)
+      return requestJson(`${STATUS_PATH}?${query.toString()}`, signal === undefined ? {} : { signal })
     }
 
-    function postInit(workspaceId, signal) {
+    function postInit(workspaceId, sessionId, signal) {
+      const body = { workspaceId, confirmed: true }
+      if (typeof sessionId === 'string' && sessionId.length > 0) body.sessionId = sessionId
       const options = {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ workspaceId }),
+        body: JSON.stringify(body),
       }
       if (signal !== undefined) options.signal = signal
       return requestJson(INIT_PATH, options)
     }
 
-    function postUndo(workspaceId, signal) {
+    function postUndo(workspaceId, sessionId, signal) {
+      const body = { workspaceId, confirmed: true }
+      if (typeof sessionId === 'string' && sessionId.length > 0) body.sessionId = sessionId
       const options = {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ workspaceId }),
+        body: JSON.stringify(body),
       }
       if (signal !== undefined) options.signal = signal
       return requestJson(UNDO_PATH, options)
@@ -1305,6 +1475,37 @@ window.__ModuleLoader__.load({
       return status !== null && typeof status === 'object'
         && status.binary !== null && typeof status.binary === 'object'
         && status.binary.ok === false
+    }
+
+    function statusSandbox(status) {
+      const sandbox = status !== null && typeof status === 'object' ? status.sandbox : null
+      if (sandbox === null || typeof sandbox !== 'object') return null
+      return { mode: sandbox.mode, workspaceRoot: sandbox.workspaceRoot, source: sandbox.source }
+    }
+
+    function statusApproval(status) {
+      const approval = status !== null && typeof status === 'object' ? status.approval : null
+      if (approval === null || typeof approval !== 'object') return null
+      return { policy: approvalPolicyOf(status) }
+    }
+
+    function approvalPolicyOf(status) {
+      return status !== null && typeof status === 'object'
+        && status.approval !== null && typeof status.approval === 'object'
+        && status.approval.policy === 'never' ? 'never' : 'ask'
+    }
+
+    function sandboxModeText(mode) {
+      switch (mode) {
+        case 'workspace-write':
+          return '工作区内修改'
+        case 'danger-full-access':
+          return '完全访问'
+        case 'read-only':
+          return '只读（无法初始化）'
+        default:
+          return '未知'
+      }
     }
 
     function undoReasonText(reason) {
