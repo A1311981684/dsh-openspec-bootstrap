@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "OpenSpec 初始化",
+    "description": "新建工作区后询问或自动执行 openspec init --tools dsh，并在会话输入框下提供初始化按钮。"
+  }
+}

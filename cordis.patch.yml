@@ -1,0 +1,6 @@
+- insert:
+    - id: openspec-bootstrap
+      name: dsh-openspec-bootstrap
+      config:
+        openspecPath: ""
+        timeoutMs: 120000

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="OpenSpec bootstrap">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#2563eb"/>
+  <path d="M18 16h20l10 10v22a4 4 0 0 1-4 4H18a4 4 0 0 1-4-4V20a4 4 0 0 1 4-4Z" fill="#fff" fill-opacity=".96"/>
+  <path d="M38 16v8a2 2 0 0 0 2 2h8" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M23 32h16M23 38h16M23 44h10" fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="47" cy="47" r="9" fill="#0f172a"/>
+  <path d="M43 47.5l2.7 2.7 5.3-5.6" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

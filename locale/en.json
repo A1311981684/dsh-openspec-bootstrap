@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "OpenSpec bootstrap",
+    "description": "Offer or automatically run openspec init --tools dsh for new workspaces, with an initialization button under the composer."
+  }
+}
