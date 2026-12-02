@@ -5,9 +5,22 @@
 把 OpenSpec 的 DSH 初始化动作接到 DSH Web 的两个位置：
 
 1. 新建工作区后弹窗询问是否初始化。选项为“初始化”“暂不”“初始化并以后都自动”。
-2. 已有工作区的会话输入框工具行右侧显示按钮。未初始化显示“初始化 OpenSpec”，部分初始化显示“修复 OpenSpec 初始化”，已完整初始化则不显示。
+2. 已有工作区的会话输入框工具行右侧显示按钮。未初始化且检测不到可用 OpenSpec 2.x 时显示灰态“未安装 OpenSpec”，可查看安装方式和查找位置；未初始化且 OpenSpec 可用时显示“初始化 OpenSpec”；已初始化且可安全撤销时显示“撤销初始化”；已初始化但不提供撤销时显示灰态“OpenSpec 已初始化”，按钮可点击查看目标目录、技能状态和不能撤销的原因，并可在缺少项目内技能时补齐。
 
 按钮和弹窗都通过 Host 路由工作，前端只发送 `workspaceId`，真实目录由 Host 的 `workspaceRegistry` 反查，再按“从工作区目录向上找最近 `.git`（目录或文件）”的规则解析目标目录。
+
+按钮悬浮会显示将执行的 `openspec init --tools dsh` 和解析后的目标目录；自动模式静默初始化后会显示 6 秒、可点击关闭的非模态提示，失败时同时弹窗。
+
+## 未安装 OpenSpec
+
+当状态接口返回 `binary.ok === false` 且目标目录尚未初始化时，会话按钮显示灰态“未安装 OpenSpec”。悬浮提示和点击后的说明弹窗都会给出两种安装方式：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Fission-AI/OpenSpec/main/scripts/binary/install.sh | sh
+npm install -g @fission-ai/openspec@latest
+```
+
+说明弹窗会列出 Host 本次查找过的位置（最多展示 6 条，超出时显示总数），并提供“重新检测”。重新检测仍不可用时弹窗保留并提示“仍未检测到”；检测到可用二进制后关闭弹窗并刷新按钮。新建工作区如果检测不到二进制，不会执行初始化（自动模式也一样），而是直接打开该说明弹窗；已初始化的工作区不受影响，撤销也不依赖二进制。
 
 ## 会生成什么
 
@@ -20,6 +33,10 @@
 
 DSH 会自动发现目标目录下的 `.agents/skills`。
 
+## 初始化判定
+
+只要 `<target>/openspec/config.yaml` 存在，就视为已初始化；这是 OpenSpec 自己的根标记。项目内 `.agents/skills` 和全局 `~/.agents/skills` 都是可选技能面：项目内缺少 `openspec*/SKILL.md` 只会在信息弹窗中提示，不再显示“修复 OpenSpec 初始化”，也不会影响已初始化状态判定。
+
 ## 自动模式
 
 弹窗中选择“初始化并以后都自动”会写入浏览器 localStorage：
@@ -29,6 +46,33 @@ dsh-openspec-bootstrap:auto-init = 1
 ```
 
 此后新建工作区会直接初始化，成功不提示；失败则弹窗显示错误。想恢复每次询问，在浏览器开发者工具中删除该键。
+
+自动模式开启时，会话输入框右侧还会显示一个小标签“自动初始化：开”。点击标签会删除该 localStorage 键并恢复每次询问；toast 中的“以后改为每次询问”链接使用同一状态，两处会同步更新。
+
+## 撤销初始化
+
+每次成功执行 `openspec init` 后，插件会在目标目录写入回执：
+
+```text
+.agents/skills/.openspec-bootstrap.json
+```
+
+回执记录这次初始化新建的 `openspec/`、`.agents/`、`.agents/skills/`、OpenSpec 技能目录、`.openspec-target` 以及 `config.yaml` 的 SHA-256。重复初始化会覆盖回执，只记录最近一次新造出的内容。
+
+有回执时，撤销只处理回执记录且当前仍存在的路径；用户另外创建的文件和技能目录不会删除。没有回执的老目录只有在完全符合干净初始化空骨架时才允许撤销：
+
+- `openspec/config.yaml` 的哈希与 OpenSpec 2.2.0 标准模板一致，并包含模板特征。
+- `openspec/specs/.gitkeep`、`openspec/changes/archive/.gitkeep` 仍在。
+- 项目内没有技能也可以撤销；若存在 `.agents/skills/`，只清理其中的 `openspec*` 技能目录或 `.openspec-target`。
+
+以下情况一律拒绝撤销，并在按钮 tooltip 或接口错误中说明原因：
+
+- `openspec/specs` 或 `openspec/changes` 下有 `.gitkeep` 以外的文件，或 `changes` 下有 `archive` 以外的目录：`user_content`。
+- `config.yaml` 与回执记录或标准模板不一致：`config_modified`。
+- 没有回执且目录不是严格空骨架：`not_recorded_with_content`。
+- 目标没有 OpenSpec 初始化：`not_initialized` / `nothing_to_undo`。
+
+撤销按“先 `openspec/`，再技能目录和 `.openspec-target`，最后回执”的顺序逐个删除。每个路径删除前都会做 realpath 包含性校验，确保落在目标目录内；单条失败不会中断其余删除，接口返回 `removed` 与 `failed` 汇总。删除完成后不会残留 `openspec/` 或 `.agents/skills/openspec*`，也不会 `rm -rf` 整个项目目录。
 
 ## 限制与注意
 

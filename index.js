@@ -1,11 +1,23 @@
-/** Host half: authenticated OpenSpec status and initialization routes. */
+/** Host half: authenticated OpenSpec status, initialization, and undo routes. */
 
-import { inspect, checkVersion, findBinary, resolveTarget, runInit } from './lib/openspec.js'
+import {
+  captureInitState,
+  checkVersion,
+  describeBinary,
+  findBinary,
+  inspect,
+  resolveTarget,
+  runInit,
+  undo as undoInitialization,
+  undoPlan,
+  writeInitReceipt,
+} from './lib/openspec.js'
 
 export const inject = ['connection', 'workspaceRegistry']
 
 const STATUS_PATH = '/api/openspec-bootstrap/status'
 const INIT_PATH = '/api/openspec-bootstrap/init'
+const UNDO_PATH = '/api/openspec-bootstrap/undo'
 const NO_STORE = { 'cache-control': 'no-store' }
 const VERSION_TIMEOUT_MS = 5_000
 
@@ -33,6 +45,13 @@ export function apply(ctx, config) {
     requestBody: 'buffered',
     fetch: request => guarded(ctx, () => handleInit(ctx, settings, inFlight, request)),
   }), 'openspec-bootstrap: init route')
+
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: UNDO_PATH,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: request => guarded(ctx, () => handleUndo(ctx, inFlight, request)),
+  }), 'openspec-bootstrap: undo route')
 }
 
 async function handleStatus(ctx, settings, request) {
@@ -60,7 +79,10 @@ async function handleInit(ctx, settings, inFlight, request) {
     throw new RouteError('openspec_not_found', '找不到可用的 openspec 可执行文件，请检查 openspecPath 或 PATH。', 404)
   }
 
-  const result = await sharedInit(inFlight, target.targetPath, binary, settings)
+  const result = await sharedInit(inFlight, target.targetPath, binary, settings, {
+    workspaceId,
+    workspacePath: target.workspacePath,
+  })
   if (result.timedOut) {
     throw new RouteError('timeout', `openspec init 超时（${settings.timeoutMs}ms）。`, 504, commandDetails(result))
   }
@@ -83,35 +105,90 @@ async function handleInit(ctx, settings, inFlight, request) {
   })
 }
 
-function sharedInit(inFlight, targetPath, binary, settings) {
-  let task = inFlight.get(targetPath)
-  if (task === undefined) {
-    task = performInit(targetPath, binary, settings)
-    inFlight.set(targetPath, task)
-    const cleanup = () => {
-      if (inFlight.get(targetPath) === task) inFlight.delete(targetPath)
-    }
-    task.then(cleanup, cleanup)
+async function handleUndo(ctx, inFlight, request) {
+  requireSameOrigin(request)
+  const body = await readJson(request)
+  const workspaceId = body !== null && typeof body === 'object' ? body.workspaceId : undefined
+  if (typeof workspaceId !== 'string' || workspaceId.length === 0) {
+    throw new RouteError('bad_request', '请求体必须包含 workspaceId。', 400)
   }
-  return task
+  const workspace = requireWorkspace(ctx, workspaceId)
+  const target = resolveWorkspaceTarget(workspace)
+
+  let result
+  try {
+    result = await sharedUndo(inFlight, target.targetPath)
+  } catch (error) {
+    if (error?.code === 'nothing_to_undo') {
+      throw new RouteError('nothing_to_undo', '目标目录没有可撤销的 OpenSpec 初始化。', 409, { reason: error.reason })
+    }
+    if (error?.code === 'undo_not_allowed') {
+      throw new RouteError('undo_not_allowed', undoReasonMessage(error.reason), 409, { reason: error.reason })
+    }
+    throw error
+  }
+
+  return json({
+    ok: true,
+    targetPath: target.targetPath,
+    removed: result.removed,
+    failed: result.failed,
+    workspacePath: target.workspacePath,
+  })
 }
 
-async function performInit(targetPath, binary, settings) {
+function sharedInit(inFlight, targetPath, binary, settings, workspace) {
+  return sharedOperation(inFlight, targetPath, 'init', () => performInit(targetPath, binary, settings, workspace))
+}
+
+function sharedUndo(inFlight, targetPath) {
+  return sharedOperation(inFlight, targetPath, 'undo', () => undoInitialization(targetPath))
+}
+
+function sharedOperation(inFlight, targetPath, kind, operation) {
+  const current = inFlight.get(targetPath)
+  if (kind === 'init' && current?.kind === 'init') return current.promise
+
+  const previous = current?.promise ?? Promise.resolve()
+  const promise = previous.catch(() => {}).then(operation)
+  const entry = { kind, promise }
+  inFlight.set(targetPath, entry)
+  const cleanup = () => {
+    if (inFlight.get(targetPath) === entry) inFlight.delete(targetPath)
+  }
+  promise.then(cleanup, cleanup)
+  return promise
+}
+
+async function performInit(targetPath, binary, settings, workspace) {
   const before = inspect(targetPath)
-  if (before.initialized) {
+  if (before.initialized && before.skills.project) {
     return { ok: true, exitCode: 0, timedOut: false, stdout: '', stderr: '' }
   }
+  const snapshot = captureInitState(targetPath)
   const version = await checkVersion(binary, VERSION_TIMEOUT_MS)
   if (!version.ok) {
     const suffix = version.version === null ? '' : `（当前 ${version.version}）`
     throw new RouteError('openspec_too_old', `OpenSpec 需要 2.0.0 或更高版本${suffix}。`, 409)
   }
-  return await runInit({
+  const result = await runInit({
     binary,
     cwd: targetPath,
     timeoutMs: settings.timeoutMs,
     env: { ...process.env, CI: '1' },
   })
+  if (result.ok) {
+    try {
+      writeInitReceipt(targetPath, {
+        workspaceId: workspace.workspaceId,
+        workspacePath: workspace.workspacePath,
+        before: snapshot,
+      })
+    } catch (error) {
+      throw new RouteError('receipt_failed', `OpenSpec 初始化成功，但写入撤销回执失败：${messageOf(error)}`, 500)
+    }
+  }
+  return result
 }
 
 async function describeWorkspace(settings, workspace) {
@@ -123,11 +200,11 @@ async function describeWorkspace(settings, workspace) {
     throw new RouteError('path_missing', `无法读取目标目录：${target.targetPath}（${messageOf(error)}）`, 404)
   }
 
-  const binaryPath = findBinary(settings.openspecPath)
-  let binary = { path: null, version: null, ok: false }
-  if (binaryPath !== null) {
-    const version = await checkVersion(binaryPath, VERSION_TIMEOUT_MS)
-    binary = { path: binaryPath, version: version.version, ok: version.ok }
+  const binaryInfo = describeBinary(settings.openspecPath)
+  let binary = { path: binaryInfo.path, version: null, ok: false, searched: binaryInfo.searched }
+  if (binaryInfo.path !== null) {
+    const version = await checkVersion(binaryInfo.path, VERSION_TIMEOUT_MS)
+    binary = { path: binaryInfo.path, version: version.version, ok: version.ok, searched: binaryInfo.searched }
   }
 
   return {
@@ -135,8 +212,24 @@ async function describeWorkspace(settings, workspace) {
     targetPath: target.targetPath,
     isRepoRoot: target.isRepoRoot,
     initialized: state.initialized,
-    partial: state.partial,
+    skills: state.skills,
     binary,
+    undo: undoPlan(target.targetPath),
+  }
+}
+
+function undoReasonMessage(reason) {
+  switch (reason) {
+    case 'user_content':
+      return '目录里已有你的规格或变更内容，不能撤销 OpenSpec 初始化。'
+    case 'config_modified':
+      return 'OpenSpec 配置被修改过，不能撤销初始化。'
+    case 'not_recorded_with_content':
+      return '没有初始化回执，且目录包含空骨架以外的内容，不能安全撤销。'
+    case 'not_initialized':
+      return '目标目录没有可撤销的 OpenSpec 初始化。'
+    default:
+      return '当前目录不满足撤销 OpenSpec 初始化的条件。'
   }
 }
 

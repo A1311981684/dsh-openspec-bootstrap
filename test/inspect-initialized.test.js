@@ -3,9 +3,10 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { inspect } from '../lib/openspec.js'
-import { scratch } from './helpers.js'
+import { isolateHome, scratch } from './helpers.js'
 
-test('inspect reports both surfaces as initialized', t => {
+test('inspect reports config and project skills as initialized', t => {
+  isolateHome(t)
   const root = scratch(t)
   const workspace = join(root, 'complete')
   mkdirSync(join(workspace, 'openspec'), { recursive: true })
@@ -15,7 +16,7 @@ test('inspect reports both surfaces as initialized', t => {
 
   assert.deepEqual(inspect(workspace), {
     initialized: true,
-    partial: false,
-    files: { config: true, skills: true },
+    skills: { project: true, global: false },
+    files: { config: true, skillsProject: true },
   })
 })
