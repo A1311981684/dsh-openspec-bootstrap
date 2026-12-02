@@ -55,6 +55,7 @@ export function apply(ctx, config) {
 }
 
 async function handleStatus(ctx, settings, request) {
+  requireTrusted(ctx, request)
   requireSameOrigin(request)
   const workspaceId = new URL(request.url).searchParams.get('workspaceId')
   if (workspaceId === null || workspaceId.length === 0) {
@@ -66,6 +67,7 @@ async function handleStatus(ctx, settings, request) {
 }
 
 async function handleInit(ctx, settings, inFlight, request) {
+  requireTrusted(ctx, request)
   requireSameOrigin(request)
   const body = await readJson(request)
   const workspaceId = body !== null && typeof body === 'object' ? body.workspaceId : undefined
@@ -106,6 +108,7 @@ async function handleInit(ctx, settings, inFlight, request) {
 }
 
 async function handleUndo(ctx, inFlight, request) {
+  requireTrusted(ctx, request)
   requireSameOrigin(request)
   const body = await readJson(request)
   const workspaceId = body !== null && typeof body === 'object' ? body.workspaceId : undefined
@@ -252,6 +255,30 @@ function requireWorkspace(ctx, workspaceId) {
     throw new RouteError('workspace_not_found', `工作区不存在：${workspaceId}`, 404)
   }
   return workspace
+}
+
+function requireTrusted(ctx, request) {
+  let rejection
+  try {
+    const connection = ctx?.connection
+    if (connection === null || connection === undefined || typeof connection.requestRejection !== 'function') {
+      throw new RouteError('unauthorized', '宿主未提供连接认证，已拒绝请求。', 403)
+    }
+    rejection = connection.requestRejection({
+      headers: request.headers,
+      method: request.method,
+      url: request.url,
+    })
+  } catch (error) {
+    if (error instanceof RouteError) throw error
+    throw new RouteError('unauthorized', '宿主连接认证失败，已拒绝请求。', 500)
+  }
+  if (rejection === 401 || rejection === 403) {
+    throw new RouteError('unauthorized', '未通过宿主的连接认证。', rejection)
+  }
+  if (rejection !== undefined) {
+    throw new RouteError('unauthorized', '宿主连接认证返回无效结果，已拒绝请求。', 403)
+  }
 }
 
 function requireSameOrigin(request) {

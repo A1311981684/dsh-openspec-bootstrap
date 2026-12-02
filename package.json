@@ -1,9 +1,28 @@
 {
   "name": "dsh-openspec-bootstrap",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "description": "Bootstrap OpenSpec in DSH workspaces",
+  "license": "MIT",
+  "author": "Wei",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/A1311981684/dsh-openspec-bootstrap.git"
+  },
+  "homepage": "https://github.com/A1311981684/dsh-openspec-bootstrap#readme",
+  "bugs": {
+    "url": "https://github.com/A1311981684/dsh-openspec-bootstrap/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "openspec",
+    "spec-driven"
+  ],
+  "engines": {
+    "dsh": ">=0.2.0 <0.3.0"
+  },
   "scripts": {
     "test": "node --test test/*.test.js"
   },
@@ -21,7 +40,8 @@
     "locale/*.json",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {

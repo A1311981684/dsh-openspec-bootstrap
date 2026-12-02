@@ -76,8 +76,8 @@ dsh-openspec-bootstrap:auto-init = 1
 
 ## 限制与注意
 
-- Host 侧在 DSH 宿主 Node 进程中执行 `openspec`，不受 DSH 文件沙箱约束。这是必要的，因为目标目录常在沙箱根之外；插件通过只接受 `workspaceId` 并自行校验同源来限制访问面。
-- Host 路由会检查 `Origin` 与请求 `Host` 同源；不同源返回 403。
+- Host 侧在 DSH 宿主 Node 进程中执行 `openspec`，不受 DSH 文件沙箱约束。这是必要的，因为目标目录常在沙箱根之外；插件通过只接受 `workspaceId`、宿主认证和同源校验来限制访问面。
+- 本机接口在处理业务前统一调用 `ctx.connection.requestRejection`；拿不到 `connection` 或认证抛错时直接拒绝（fail closed）。`Origin` 与请求 `Host` 的同源检查保留为附加防线，不同源返回 403。
 - 同一目标目录的并发初始化会合并成一次执行。
 - 只使用 Node 内置模块；浏览器侧只 require 平台提供的 `react` / `react-dom`。
 - 若配置了 `openspecPath`，该路径是权威值；不存在时不会静默回退到 PATH，而是返回明确错误。
